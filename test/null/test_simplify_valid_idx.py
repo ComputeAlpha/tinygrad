@@ -1,31 +1,32 @@
 import unittest, itertools
+from dataclasses import replace
 
-from tinygrad.codegen.late.coalesce import indexing_simplify
+from tinygrad.codegen.late.coalesce import indexing_simplify, pm_simplify_add_image
+from tinygrad import Tensor
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import UOp, Ops, graph_rewrite
-from tinygrad.uop.weak import pm_lower_index_dtype
-from tinygrad.uop.symbolic import simplify_valid, sym, pm_move_where_on_load
+from tinygrad.uop.weak import pm_commit_weak
+from tinygrad.uop.symbolic import simplify_valid, uop_given_valid, sym, pm_move_where_on_load
 from tinygrad.helpers import Context
 from test.helpers import full_rewrite
 from test.null.test_uop_symbolic import check_uop_against_string
 
-# symbolic-only idx + valid simplification (no late lowering of FLOORDIV/FLOORMOD)
+# symbolic-only idx + valid simplification (no late lowering of DIV/MOD)
 def simplify_valid_idx(sink: UOp) -> UOp: return graph_rewrite(sink, sym+pm_move_where_on_load, name="simplify_valid_idx")
 # image-aware idx + valid simplification: adds the codegen-layer matcher that drops provably in-bounds gates
 def simplify_image_idx(sink: UOp) -> UOp: return graph_rewrite(sink, sym+pm_move_where_on_load+indexing_simplify, name="simplify_image_idx")
 
 def get_gated_load_uop(valid:UOp, idx:UOp):
-  return UOp(Ops.LOAD, src=(
-    UOp.param(0, dtypes.float, (1024,)).index(idx.valid(valid)),
-  ))
+  return UOp.param(0, dtypes.float, 1024).index(idx.valid(valid)).load()
+
+def get_gated_store_uop(valid:UOp, idx:UOp):
+  return UOp.param(0, dtypes.float, 1024).index(idx.valid(valid)).store(1.0)
 
 def get_load_image_uop(image_shape:tuple[int, ...], valid:UOp, idx:tuple[UOp, UOp]):
-  return UOp(Ops.LOAD, src=(
-    UOp.param(0, dtypes.float, image_shape).index(idx[1].valid(valid), idx[0].valid(valid)),
-  ))
+  return UOp.param(0, dtypes.float, image_shape).index(idx[1].valid(valid), idx[0].valid(valid)).load()
 
-def Special(expr, nmax): return UOp(Ops.SPECIAL, src=(UOp.const(nmax),), arg=expr)
-def Variable(expr, nmin, nmax): return UOp.variable(expr, nmin, nmax, param=True)
+def Special(expr, nmax): return UOp.special(nmax, expr)
+def Variable(expr, nmin, nmax): return UOp.variable(expr, nmin, nmax)
 def Range(n, nmax): return UOp.range(nmax, n)
 
 class TestValidIdxSimplification(unittest.TestCase):
@@ -43,7 +44,7 @@ class TestValidIdxSimplification(unittest.TestCase):
     load = get_gated_load_uop(gate, idx)
     self.check(load,
       "0",
-      "(((lidx0+(gidx0*4))<19)!=True)")
+      "((lidx0+(gidx0*4))<19).eq(False)")
 
   def test_simplify_within_valid1(self):
     ridx0 = Range(0, 4)
@@ -64,6 +65,17 @@ class TestValidIdxSimplification(unittest.TestCase):
     valid = (alu0 < 57) & (alu0 >= 1)
     self.assertIsNone(simplify_valid(valid))
 
+  def test_simplex_const_term_keeps_lanes_aligned(self):
+    # the 1 in the valid is not a simplex variable, lane +1 must simplify like the other lanes
+    a, b, c, d = Variable("a", 0, 7), Variable("b", 0, 7), Variable("c", 0, 3), Variable("d", 0, 1)
+    valid = ((a+b+1)<1).ne(True) & ((c+d)<1).ne(True)
+    base = ((a*8+b+c*128+d*64+1000)%1024)*4
+    self.assertTrue(all(uop_given_valid(valid, base+k).src[0] is uop_given_valid(valid, base+0).src[0] for k in range(1, 4)))
+
+  def test_bitwise_and_is_not_a_valid(self):
+    ridx0 = Range(0, 16)
+    self.assertEqual(simplify_valid_idx(UOp.sink((ridx0 & UOp.const(12, dtypes.int)) & ridx0)).src[0].render(), "((i32)(r0)&12&(i32)(r0))")
+
   def test_valid_order_matters1(self):
     ridx0 = Range(0, 2)
     v0 = ridx0<1
@@ -83,6 +95,13 @@ class TestValidIdxSimplification(unittest.TestCase):
 
     for v in itertools.permutations([v0,v1,v2,v3]):
       self.assertEqual(simplify_valid(v[0]&v[1]&v[2]&v[3]).render(), "False")
+
+  def test_valid_stronger_bound_first(self):
+    # A weaker bound on the whole sum must not hide the tighter bound on r5 (CL IMAGE replay).
+    r3, r5 = Range(3, 2), Range(5, 8)
+    for clauses in itertools.permutations([r5<7, r3*7+r5<8, r3*7+r5<7]):
+      valid = graph_rewrite(UOp.uprod(*clauses), sym)
+      self.assertEqual(set(valid.split_uop(Ops.AND)), {r5<7, r3<1})
 
   def test_simplify_valid_from_div(self):
     x = Variable("x", -100, 100)
@@ -183,7 +202,7 @@ class TestValidIdxSimplification(unittest.TestCase):
     load = get_gated_load_uop(valid, idx)
     self.check(load,
       "1",
-      "((((r0+r1)<1)!=True)&(((r2+r3)<1)!=True))")
+      "(((r0+r1)<1).eq(False)&((r2+r3)<1).eq(False))")
 
   def test_valid_with_non_const_rhs(self):
     ridx0 = Range(0, 1024)
@@ -224,11 +243,11 @@ class TestImageSimplification(unittest.TestCase):
     # should match any one of the AND clause and drop the matched statement from valid
     valid = (gidx0<1).ne(True) & (gidx1<1).ne(True)
     load = get_load_image_uop(shape, valid, (gidx0+1, gidx1-1))
-    self.check(load, "((gidx0<1)!=True)", "(gidx0+1)", "(gidx1+-1)")
+    self.check(load, "(gidx0<1).eq(False)", "(gidx0+1)", "(gidx1+-1)")
 
     valid = (gidx0<1).ne(True) & (gidx1<1).ne(True)
     load = get_load_image_uop(shape, valid, (gidx0, gidx1-1))
-    self.check(load, "((gidx0<1)!=True)", "gidx0", "(gidx1+-1)")
+    self.check(load, "(gidx0<1).eq(False)", "gidx0", "(gidx1+-1)")
 
   def test_idx_lt_bound(self):
     # (idx1 < image_bound) ? (..., idx1) : 0 can drop the valid
@@ -239,6 +258,8 @@ class TestImageSimplification(unittest.TestCase):
 
     # same thing, valid has a div
     load = get_load_image_uop((10, 10, 4), gidx1//2<5, (gidx0, gidx1))
+    self.check(load, None, "gidx0", "gidx1")
+    load = get_load_image_uop((10, 10, 4), gidx1<=9, (gidx0, gidx1))
     self.check(load, None, "gidx0", "gidx1")
 
     # 10x20 image, not out of bound
@@ -461,7 +482,7 @@ class TestImageSimplification(unittest.TestCase):
       self.check(load, None, "(gidx0+lidx0*1024+r0*1024+lidx1*128+-3168)", "0")
     except AssertionError:
       # TODO: fold valid
-      self.check(load, "(((lidx1<1)!=True)&((lidx0+r0)<19))",
+      self.check(load, "((lidx1<1).eq(False)&((lidx0+r0)<19))",
                        "(gidx0+lidx1*128+(lidx0*1024+r0*1024)+-3168)", "0")
 
   def test_simplify10(self):
@@ -480,7 +501,7 @@ class TestImageSimplification(unittest.TestCase):
       self.check(load, None, "(lidx2+gidx0*4+lidx0*1024+r0*1024+lidx1*256+-3264)", "0")
     except AssertionError:
       # TODO: fold valid
-      self.check(load, "(((lidx1<1)!=True)&((lidx0+r0)<11))",
+      self.check(load, "((lidx1<1).eq(False)&((lidx0+r0)<11))",
                        "(lidx2+gidx0*4+lidx1*256+(lidx0*1024+r0*1024)+-3264)", "0")
 
   def test_drop_non_monotonic_window(self):
@@ -500,8 +521,21 @@ class TestImageSimplification(unittest.TestCase):
     idx_y = (f + UOp.const(1.0)).cast(dtypes.int)
     load = get_load_image_uop((10, 10, 4), (UOp.const(-1) < idx_y) & (idx_y < UOp.const(10)),
                               (Special("gidx0", 10), idx_y))
-    off = graph_rewrite(load.sink(), pm_lower_index_dtype+indexing_simplify, ctx={}).src[0].src[0]
+    off = graph_rewrite(load.sink(), pm_commit_weak+indexing_simplify).src[0].src[0]
     self.assertEqual(off.src[1].get_valid(), UOp.const(True))
+
+  def test_int64_index_into_image_with_emulated_long(self):
+    with Context(DEV="NULL:OPENCL:,IMAGE_PITCH_ALIGNMENT=64", IMAGE=1, EMULATED_DTYPES="long"):
+      Tensor.empty(96, 128)[Tensor([3, 1, 5], dtype=dtypes.int64)].realize()
+
+class TestImageStore(unittest.TestCase):
+  def test_half_store_converts_lane_by_lane(self):
+    # a half4 stored to a half image converts to float per lane: a half4->float4 CAST is not valid OpenCL
+    img = UOp.param(0, dtypes.half, 256)
+    img = img.replace(arg=replace(img.arg, image=(8, 8)))
+    gidx0, gidx1 = Special("gidx0", 8), Special("gidx1", 8)
+    store = graph_rewrite(img.index(gidx1, gidx0).store(UOp.param(1, dtypes.half, (64, 4)).index(gidx1*8+gidx0)), pm_simplify_add_image)
+    self.assertEqual([(s.op, s.shape) for s in store.src[1].src], [(Ops.CAST, ())]*4)
 
 class TestDropTrueGate(unittest.TestCase):
   def test_drop_true_gate_on_index(self):
@@ -509,14 +543,21 @@ class TestDropTrueGate(unittest.TestCase):
     from tinygrad.codegen.late.coalesce import indexing_simplify
     from tinygrad.uop.ops import graph_rewrite
     from tinygrad.uop.symbolic import sym
-    buf = UOp.param(0, dtypes.int, (1,))
+    buf = UOp.param(0, dtypes.int, 1)
     idx = UOp.const(0)
     true_gate = UOp.const(True)
-    index_with_gate = UOp(Ops.INDEX, src=(buf, idx.valid(true_gate)))
+    index_with_gate = buf.index(idx.valid(true_gate))
     # apply the optimization
     result = graph_rewrite(index_with_gate, sym+indexing_simplify)
     # the True valid should be dropped (INDEX should only have 2 sources)
     self.assertEqual(len(result.src), 2, "True valid should be dropped from INDEX")
+
+  def test_const_gate_clause_is_not_moved_to_load(self):
+    # a const clause constrains nothing, so moving it only adds "&True" to the load's valid
+    r0, r1 = Range(0, 32), Range(1, 32)
+    idx = UOp.param(0, dtypes.float, 1024).index((r0+r1+r1*32-31).valid((r0+r1<31).ne(True)))
+    where = UOp.const(True).where(idx, UOp.const(0.0))
+    self.assertIs(graph_rewrite(where, pm_move_where_on_load), where)
 
 class TestRangeShrink(unittest.TestCase):
   def get_ranges(self, sink):
@@ -524,54 +565,61 @@ class TestRangeShrink(unittest.TestCase):
       result = full_rewrite(sink)
     return [u for u in result.toposort() if u.op is Ops.RANGE]
 
+  def assert_range_end(self, ranges:list[UOp], end:int):
+    self.assertEqual(len(ranges), 1)
+    with Context(NOOPT=1, SPEC=0): expected = full_rewrite(UOp.const(end, dtypes.int).sink()).src[0]
+    self.assertIs(ranges[0].src[0], expected)
+
   def test_range_shrink_single_guard(self):
     # range 0..203 guarded by r < 4 everywhere -> shrink to 0..3
     r = Range(0, 204)
-    load = get_gated_load_uop(r < UOp.const(4), r)
-    ranges = self.get_ranges(load.sink())
-    self.assertEqual(len(ranges), 1)
-    self.assertEqual(ranges[0].src[0].val, 4)
+    store = get_gated_store_uop(r < UOp.const(4), r)
+    ranges = self.get_ranges(store.sink())
+    self.assert_range_end(ranges, 4)
 
   def test_range_shrink_picks_max_guard(self):
-    # two loads guard the same range with r < 4 and r < 8 -> shrink to max(4, 8) = 8
+    # two stores guard the same range with r < 4 and r < 8 -> shrink to max(4, 8) = 8
     r = Range(0, 204)
-    load1 = get_gated_load_uop(r < UOp.const(4), r)
-    load2 = get_gated_load_uop(r < UOp.const(8), r)
-    ranges = self.get_ranges(UOp.sink(load1, load2))
-    self.assertEqual(len(ranges), 1)
-    self.assertEqual(ranges[0].src[0].val, 8)
+    store1 = get_gated_store_uop(r < UOp.const(4), r)
+    store2 = UOp.param(1, dtypes.float, 1024).index(r.valid(r < UOp.const(8))).store(1.0)
+    ranges = self.get_ranges(UOp.sink(store1, store2))
+    self.assert_range_end(ranges, 8)
 
   def test_range_no_shrink_guard_ge_max(self):
     # guard r < 300 with range max 204 -> no shrink (guard doesn't constrain)
     r = Range(0, 204)
-    load = get_gated_load_uop(r < UOp.const(300), r)
-    ranges = self.get_ranges(load.sink())
-    self.assertEqual(len(ranges), 1)
-    self.assertEqual(ranges[0].src[0].val, 204)
+    store = get_gated_store_uop(r < UOp.const(300), r)
+    ranges = self.get_ranges(store.sink())
+    self.assert_range_end(ranges, 204)
 
   def test_range_no_shrink_when_unguarded_elsewhere(self):
-    # one load guards r < 4, but another load uses r without a gate -> no shrink
+    # one store guards r < 4, but another store uses r without a gate -> no shrink
     r = Range(0, 204)
-    load1 = get_gated_load_uop(r < UOp.const(4), r)
-    load2 = UOp(Ops.LOAD, src=(UOp.param(1, dtypes.float, (204,)).index(r),))
-    ranges = self.get_ranges(UOp.sink(load1, load2))
-    self.assertEqual(len(ranges), 1)
-    self.assertEqual(ranges[0].src[0].val, 204)
+    store1 = get_gated_store_uop(r < UOp.const(4), r)
+    store2 = UOp.param(1, dtypes.float, 204).index(r).store(1.0)
+    ranges = self.get_ranges(UOp.sink(store1, store2))
+    self.assert_range_end(ranges, 204)
+
+  def test_range_shrink_ignores_ungated_read(self):
+    # the store guards r < 4 and its value reads r without a gate -> shrink to 0..3
+    r = Range(0, 204)
+    store = UOp.param(0, dtypes.float, 1024).index(r.valid(r < UOp.const(4))).store(UOp.param(1, dtypes.float, 204).index(r).load())
+    ranges = self.get_ranges(store.sink())
+    self.assert_range_end(ranges, 4)
 
   def test_range_no_shrink_when_used_in_reduce(self):
-    # range used in both a gated load AND directly in the reduce expression -> no shrink
+    # a gated store inside the reduce guards r < 4, but the reduce sums every iteration -> no shrink
     r = Range(0, 204)
-    gated_load = get_gated_load_uop(r < UOp.const(4), r)
-    red = (r.cast(dtypes.float) + gated_load).reduce(r, arg=Ops.ADD)
-    ranges = self.get_ranges(red.sink())
-    self.assertEqual(len(ranges), 1)
-    self.assertEqual(ranges[0].src[0].val, 204)
+    gated_store = get_gated_store_uop(r < UOp.const(4), r)
+    red = r.cast(dtypes.float).after(gated_store).reduce(r, arg=Ops.ADD)
+    ranges = self.get_ranges(UOp.param(1, dtypes.float, 1)[0].store(red).sink())
+    self.assert_range_end(ranges, 204)
 
   def test_range_shrink_to_single_iteration(self):
     # guard r < 1 shrinks range to 1 -> single iteration, range eliminated entirely
     r = Range(0, 204)
-    load = get_gated_load_uop(r < UOp.const(1), r)
-    ranges = self.get_ranges(load.sink())
+    store = get_gated_store_uop(r < UOp.const(1), r)
+    ranges = self.get_ranges(store.sink())
     self.assertEqual(len(ranges), 0)
 
   def test_range_shrink_store_where_invalid(self):
@@ -579,18 +627,16 @@ class TestRangeShrink(unittest.TestCase):
     from tinygrad.dtype import Invalid
     r = Range(0, 204)
     x = (r < 4).where(UOp.const(1.0), Invalid)
-    ranges = self.get_ranges(UOp.param(0, dtypes.float, (204,)).index(r).store((r < 4).where(x, Invalid)).sink())
-    self.assertEqual(len(ranges), 1)
-    self.assertEqual(ranges[0].src[0].val, 4)
+    ranges = self.get_ranges(UOp.param(0, dtypes.float, 204).index(r).store((r < 4).where(x, Invalid)).sink())
+    self.assert_range_end(ranges, 4)
 
   def test_range_shrink_store_where_invalid_flipped(self):
     # above, but flipped
     from tinygrad.dtype import Invalid
     r = Range(0, 204)
     x = (r < 4).where(UOp.const(1.0), Invalid)
-    ranges = self.get_ranges(UOp.param(0, dtypes.float, (204,)).index(r).store((r >= 4).where(Invalid, x)).sink())
-    self.assertEqual(len(ranges), 1)
-    self.assertEqual(ranges[0].src[0].val, 4)
+    ranges = self.get_ranges(UOp.param(0, dtypes.float, 204).index(r).store((r >= 4).where(Invalid, x)).sink())
+    self.assert_range_end(ranges, 4)
 
 if __name__ == '__main__':
   unittest.main()
